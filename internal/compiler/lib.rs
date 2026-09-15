@@ -434,6 +434,42 @@ pub async fn load_root_file_with_raw_type_loader(
     (path, diagnostics, loader, raw_type_loader)
 }
 
+/// Compile a root file into an already-existing `TypeLoader`, like
+/// [`load_root_file`] would, but without creating a fresh one.
+///
+/// Documents that are already loaded into `loader` (for example the standard
+/// library imported by an earlier compilation made with an equivalent
+/// [`CompilerConfiguration`]) are reused as-is, instead of being parsed and
+/// analyzed again. The caller must ensure `loader` was created from a
+/// configuration equivalent to `compiler_config`; this function only applies
+/// the configuration to the diagnostics and any compile-time side effects.
+pub async fn load_root_file_in_existing_loader(
+    loader: &mut typeloader::TypeLoader,
+    path: &Path,
+    source_path: &Path,
+    source_code: String,
+    mut diagnostics: diagnostics::BuildDiagnostics,
+    #[allow(unused_mut)] mut compiler_config: CompilerConfiguration,
+) -> (std::path::PathBuf, diagnostics::BuildDiagnostics, Option<typeloader::TypeLoader>) {
+    // the inherited document state produces equivalent behavior.
+    #[cfg(feature = "renderer-software")]
+    if compiler_config.embed_resources == EmbedResourcesKind::EmbedTextures {
+        // disable accessibility when compiling for the software renderer
+        // accessibility is not supported with backend that support software renderer anyway
+        compiler_config.accessibility = false;
+    }
+    diagnostics.enable_experimental = compiler_config.enable_experimental;
+    #[cfg(feature = "slint-sc")]
+    {
+        diagnostics.slint_sc = compiler_config.slint_sc;
+    }
+
+    let (path, raw_type_loader) =
+        loader.load_root_file(path, source_path, source_code, true, &mut diagnostics).await;
+
+    (path, diagnostics, raw_type_loader)
+}
+
 /// Returns true and emits an error if experimental features should be disabled.
 ///
 /// Some experimental features are used internally which is why this function also checks

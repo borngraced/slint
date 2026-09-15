@@ -31,7 +31,8 @@ use vtable::VRc;
 #[derive(Clone, Default)]
 pub struct TypeLoaders {
     #[cfg_attr(not(any(feature = "internal", feature = "internal-highlight")), allow(dead_code))]
-    pub type_loader: Option<std::rc::Rc<i_slint_compiler::typeloader::TypeLoader>>,
+    pub type_loader:
+        Option<std::rc::Rc<std::cell::RefCell<i_slint_compiler::typeloader::TypeLoader>>>,
     #[cfg_attr(not(feature = "internal-highlight"), allow(dead_code))]
     pub raw_type_loader: Option<std::rc::Rc<i_slint_compiler::typeloader::TypeLoader>>,
     /// The object-tree component of each public component, indexed like
@@ -387,6 +388,126 @@ pub struct BuildResult {
     pub structs_and_enums: Vec<LangType>,
 }
 
+// Per-thread cache of type-loaders, keyed by the subset of the
+// [`i_slint_compiler::CompilerConfiguration`] that determines how documents
+// are compiled.
+//
+// Reusing a type-loader for compilations made with an equivalent
+// configuration avoids parsing and analyzing the standard library again on
+// every [`build_from_source`] call. Interactive tools and test suites
+// compile repeatedly with the same configuration; without this cache each
+// compilation re-prepares the whole embedded widget style.
+//
+// The cache only lives on the thread that compiled, since a
+// [`i_slint_compiler::typeloader::TypeLoader`] is not `Send`. Entries are
+// evicted least-recently-used to keep the retained memory of long-running
+// processes bounded.
+thread_local! {
+    static TYPE_LOADER_CACHE: std::cell::RefCell<
+        Vec<(String, Rc<std::cell::RefCell<i_slint_compiler::typeloader::TypeLoader>>)>,
+    > = std::cell::RefCell::new(Vec::new());
+}
+
+/// Maximum number of type-loaders retained per thread. One entry per distinct
+/// widget style is the common case.
+const TYPE_LOADER_CACHE_MAX_ENTRIES: usize = 4;
+
+/// Build the cache key for `config`: all fields that influence how imported
+/// documents are compiled. Callbacks are keyed by identity, since two
+/// callbacks that merely look equal could still return different contents.
+fn type_loader_cache_key(config: &i_slint_compiler::CompilerConfiguration) -> String {
+    let open_import_callback =
+        config.open_import_callback.as_ref().map(|c| Rc::as_ptr(c) as *const () as usize);
+    let resource_url_mapper =
+        config.resource_url_mapper.as_ref().map(|c| Rc::as_ptr(c) as *const () as usize);
+    format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        config.style,
+        config.embed_resources,
+        config.enable_experimental,
+        config.include_paths,
+        config.library_paths,
+        config.const_scale_factor,
+        config.const_image_sizes,
+        config.accessibility,
+        config.translation_domain,
+        config.default_translation_context,
+        config.no_native_menu,
+        config.error_on_binding_loop_with_window_layout,
+        config.inline_all_elements,
+        config.debug_info,
+        config.is_preview,
+        config.coverage,
+        config.debug_hooks.is_some(),
+        config.library_name,
+        config.rust_module,
+        config.cpp_namespace,
+        config.components_to_generate,
+        open_import_callback,
+        resource_url_mapper,
+    )
+}
+
+/// Compile the root file like `i_slint_compiler::load_root_file_with_raw_type_loader`,
+/// but reusing a cached type-loader when the configuration matches a previous
+/// compilation on this thread.
+async fn load_root_file_reusing_type_loader(
+    path: &std::path::Path,
+    source_path: &std::path::Path,
+    source_code: String,
+    mut diag: i_slint_compiler::diagnostics::BuildDiagnostics,
+    config: i_slint_compiler::CompilerConfiguration,
+) -> (
+    std::path::PathBuf,
+    i_slint_compiler::diagnostics::BuildDiagnostics,
+    std::rc::Rc<std::cell::RefCell<i_slint_compiler::typeloader::TypeLoader>>,
+    Option<i_slint_compiler::typeloader::TypeLoader>,
+) {
+    // The loader lives in a per-thread cache shared with the runtime, so the
+    // interpreter can reuse the retained widget/style state across repeated
+    // compilations. Borrow it mutably for the duration of the compilation;
+    // the interpreter's build futures are `!Send`, so the `RefMut` does not
+    // need to be held across a thread boundary.
+    let key = type_loader_cache_key(&config);
+    let loader = TYPE_LOADER_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let index = cache.iter().position(|(k, _)| k == &key);
+        index.map(|i| cache.remove(i).1)
+    });
+    let loader = match loader {
+        Some(loader) => loader,
+        None => {
+            // The diagnostics setup mirrors `i_slint_compiler::prepare_for_compile`:
+            // the experimental flag selects the builtin type register.
+            diag.enable_experimental = config.enable_experimental;
+            let loader = i_slint_compiler::typeloader::TypeLoader::new(config.clone(), &mut diag);
+            std::rc::Rc::new(std::cell::RefCell::new(loader))
+        }
+    };
+    let (path, diag, raw_loader) = {
+        let mut loader = loader.borrow_mut();
+        i_slint_compiler::load_root_file_in_existing_loader(
+            &mut loader,
+            path,
+            source_path,
+            source_code,
+            diag,
+            config.clone(),
+        )
+        .await
+    };
+    // Hand the (now up-to-date) loader back to the cache.
+    TYPE_LOADER_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|(k, _)| k != &key);
+        cache.push((key, loader.clone()));
+        while cache.len() > TYPE_LOADER_CACHE_MAX_ENTRIES {
+            cache.remove(0);
+        }
+    });
+    (path, diag, loader, raw_loader)
+}
+
 /// Compile a `.slint` source string.
 pub async fn build_from_source(
     source_code: String,
@@ -435,16 +556,9 @@ pub async fn build_from_source(
     config.debug_info = true;
     let diag = i_slint_compiler::diagnostics::BuildDiagnostics::default();
     let (path, mut diag, loader, raw_loader) =
-        i_slint_compiler::load_root_file_with_raw_type_loader(
-            &path,
-            &path,
-            source_code,
-            diag,
-            config.clone(),
-        )
-        .await;
+        load_root_file_reusing_type_loader(&path, &path, source_code, diag, config.clone()).await;
     #[cfg(feature = "internal")]
-    let watch_paths = loader.all_files_to_watch().into_iter().collect();
+    let watch_paths = loader.borrow().all_files_to_watch().into_iter().collect();
     let error_result = |diagnostics| BuildResult {
         diagnostics,
         components: Default::default(),
@@ -460,13 +574,13 @@ pub async fn build_from_source(
             ..error_result(diag.into_iter().collect())
         };
     }
-    let type_loader = std::rc::Rc::new(loader);
     let type_loaders = TypeLoaders {
-        type_loader: Some(type_loader.clone()),
+        type_loader: Some(loader.clone()),
         raw_type_loader: raw_loader.map(std::rc::Rc::new),
         originals: Default::default(),
     };
-    let doc = match type_loader.get_document(&path) {
+    let loader = loader.borrow();
+    let doc = match loader.get_document(&path) {
         Some(doc) => doc,
         None => {
             return BuildResult {

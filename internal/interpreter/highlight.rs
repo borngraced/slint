@@ -189,7 +189,7 @@ pub(crate) fn element_node_at_source_code_position(
     let Some(type_loader) = instance.type_loaders.type_loader.as_ref() else {
         return Vec::new();
     };
-    let Some(doc) = type_loader.get_document(path) else {
+    let Some(doc) = type_loader.borrow().get_document(path) else {
         return Vec::new();
     };
     let mut result = Vec::new();

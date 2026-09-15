@@ -1235,7 +1235,7 @@ fn extract_resources(
         let Ok(path) = dependency.to_file_path() else {
             continue;
         };
-        let Some(doc) = type_loader.get_document(&path) else {
+        let Some(doc) = type_loader.borrow().get_document(&path) else {
             continue;
         };
 
@@ -1671,7 +1671,7 @@ async fn reload_preview_impl(
     // Reflect the style the compiler actually used (after resolving the default,
     // SLINT_STYLE, and "native") in the ComboBox.
     if let Some(compiled) = &compiled {
-        set_current_style(compiled.type_loader().resolved_style.clone());
+        set_current_style(compiled.type_loader().borrow().resolved_style.clone());
     }
 
     tracing::debug!(
